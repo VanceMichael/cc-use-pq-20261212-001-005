@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { collect } from "../src/observations/intake.js";
 import { checkCoverage } from "../src/observations/coverage.js";
 import { releaseWindow, verifyReceipt } from "../src/release/receipt.js";
+import { acceptHandoffPackage, handoffWindow, traceHandoff } from "../src/release/handoff.js";
 import { encodeVolume, decodeVolume } from "../src/wire/volume.js";
 
 const window = { station: 12, start: 100, end: 140 };
@@ -31,3 +32,18 @@ assert.deepEqual(verifyReceipt(collect([broken, left]), issued.receipt), {
   verified: false, reason: "originals-changed",
 });
 console.log(JSON.stringify({ partial: coverage, receipt: issued.receipt }, null, 2));
+
+// A range handoff is cut from the same volumes: the damaged page no longer
+// blocks delivery, and the receiver can replay it without the originals.
+const handed = handoffWindow(collect([left, broken]), window, 4096);
+assert.equal(handed.handedOff, true);
+if (!handed.handedOff) {
+  throw new Error("handoff unexpectedly refused");
+}
+const accepted = acceptHandoffPackage(handed.handoff.bytesRead, 4096);
+assert.equal(accepted.accepted, true);
+assert.equal(traceHandoff(collect([left, broken]), handed.handoff.bytesRead, 4096).verified, true);
+assert.deepEqual(handed.handoff.manifest.cells.map(cell => cell.status),
+  ["measured", "measured", "measured", "no-sample"]);
+assert.equal(handed.handoff.manifest.placeholders.length, 1);
+console.log(JSON.stringify({ handoff: handed.handoff.manifest }, null, 2));

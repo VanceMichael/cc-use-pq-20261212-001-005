@@ -38,6 +38,10 @@ export interface Page {
 export interface RejectedPage {
   sequence: number;
   offset: number;
+  /** Declared payload length when the locator still describes readable bytes. */
+  length: number | null;
+  /** Declared record type from the directory entry, when it can be read. */
+  type: number;
   reason: "invalid-locator" | "sequence-conflict" | "overlap" | "checksum" | "bad-record";
 }
 
@@ -67,13 +71,32 @@ function volumeId(id: number): number {
   return id;
 }
 
-export function encodeVolume(volume: number, version: Version, records: RainRecord[]): Buffer {
+export interface SequencedRecord {
+  sequence: number;
+  record: RainRecord;
+}
+
+/**
+ * Encode a volume whose directory keeps the caller's page sequence numbers.
+ * A range-scoped handoff uses this to leave out pages it does not need while
+ * still naming every retained page exactly as the original volume named it.
+ */
+export function encodeVolumePages(volume: number, version: Version, entries: readonly SequencedRecord[]): Buffer {
   volumeId(volume);
-  if ((version !== 1 && version !== 2) || records.length > VOLUME_LIMITS.pages) {
+  if ((version !== 1 && version !== 2) || entries.length > VOLUME_LIMITS.pages) {
     throw new RangeError("unsupported volume version or page count");
   }
-  const payloads = records.map(record => encodeRecord(record, version));
-  const directoryBytes = records.length * VOLUME_LIMITS.directoryEntry;
+  const seen = new Set<number>();
+  for (const entry of entries) {
+    const sequence = sequenceId(entry.sequence);
+    if (seen.has(sequence)) {
+      throw new RangeError("duplicate page sequence");
+    }
+    seen.add(sequence);
+  }
+  const ordered = entries.toSorted((a, b) => a.sequence - b.sequence);
+  const payloads = ordered.map(entry => encodeRecord(entry.record, version));
+  const directoryBytes = ordered.length * VOLUME_LIMITS.directoryEntry;
   const size = HEADER_BYTES + directoryBytes + payloads.reduce((total, page) => total + page.length, 0);
   if (size > VOLUME_LIMITS.bytes) {
     throw new RangeError("volume too large");
@@ -82,13 +105,13 @@ export function encodeVolume(volume: number, version: Version, records: RainReco
   SIGNATURE.copy(buffer, 0);
   buffer.writeUInt8(version, 4);
   buffer.writeUInt32BE(volume, 6);
-  buffer.writeUInt16BE(records.length, 10);
+  buffer.writeUInt16BE(ordered.length, 10);
   buffer.writeUInt32BE(directoryBytes, 12);
   let offset = HEADER_BYTES + directoryBytes;
   for (const [index, payload] of payloads.entries()) {
     const entry = HEADER_BYTES + index * VOLUME_LIMITS.directoryEntry;
-    buffer.writeUInt16BE(sequenceId(index + 1), entry);
-    buffer.writeUInt8(recordType(records[index]), entry + 2);
+    buffer.writeUInt16BE(sequenceId(ordered[index].sequence), entry);
+    buffer.writeUInt8(recordType(ordered[index].record), entry + 2);
     buffer.writeUInt32BE(offset, entry + 4);
     buffer.writeUInt32BE(payload.length, entry + 8);
     hash(payload).copy(buffer, entry + 12, 0, HASH_BYTES);
@@ -96,6 +119,10 @@ export function encodeVolume(volume: number, version: Version, records: RainReco
     offset += payload.length;
   }
   return buffer;
+}
+
+export function encodeVolume(volume: number, version: Version, records: RainRecord[]): Buffer {
+  return encodeVolumePages(volume, version, records.map((record, index) => ({ sequence: index + 1, record })));
 }
 
 function readHeader(buffer: Buffer) {
@@ -173,7 +200,13 @@ export function decodeVolume(buffer: Buffer): Volume {
     sequenceCounts.set(entry.sequence, 1 + (sequenceCounts.get(entry.sequence) ?? 0));
     if (!hasValidBounds(entry, header.payloadStart, buffer.length)
         || buffer.readUInt8(entry.address + 3) !== 0) {
-      report.rejected.push({ sequence: entry.sequence, offset: entry.offset, reason: "invalid-locator" });
+      report.rejected.push({
+        sequence: entry.sequence,
+        offset: entry.offset,
+        length: null,
+        type: entry.type,
+        reason: "invalid-locator",
+      });
     } else {
       bounded.push(entry);
     }
@@ -181,7 +214,8 @@ export function decodeVolume(buffer: Buffer): Volume {
   const overlapping = overlapAddresses(bounded);
   for (const entry of bounded) {
     const { sequence, offset, length } = entry;
-    const reject = (reason: RejectedPage["reason"]) => report.rejected.push({ sequence, offset, reason });
+    const reject = (reason: RejectedPage["reason"]) =>
+      report.rejected.push({ sequence, offset, length, type: entry.type, reason });
     if (sequenceCounts.get(sequence) !== 1) {
       reject("sequence-conflict");
       continue;

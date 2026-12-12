@@ -7,6 +7,7 @@ import { ARCHIVE_LIMITS, collect, type Archive } from "./observations/intake.js"
 import { reportInventory, traceReceipt } from "./release/provenance.js";
 import { releaseWindow, verifyReceipt } from "./release/receipt.js";
 import { convertVolume } from "./release/export.js";
+import { acceptHandoffPackage, handoffWindow, traceHandoff } from "./release/handoff.js";
 import { VOLUME_LIMITS } from "./wire/volume.js";
 
 async function readBounded(path: string, limit: number): Promise<Buffer> {
@@ -70,6 +71,13 @@ function parseWindow(args: string[]): Window {
   return window;
 }
 
+async function loadHandoff(file: string | undefined): Promise<Buffer> {
+  if (!file) {
+    throw new RangeError("specify a handoff package path");
+  }
+  return readBounded(file, 32 * 1024 * 1024);
+}
+
 async function loadReceipt(file: string | undefined): Promise<unknown> {
   if (!file) {
     throw new RangeError("specify a receipt path");
@@ -84,6 +92,8 @@ export const USAGE = [
   "verify|trace RECEIPT VOLUME...",
   "compare STATION START END OLD_VOLUME... -- NEW_VOLUME...",
   "convert VOLUME_ID VERSION OUTPUT VOLUME...",
+  "handoff|accept STATION START END MAX_BYTES OUTPUT [VOLUME...|HANDOFF]",
+  "trace-handoff HANDOFF MAX_BYTES VOLUME...",
 ].join("\n");
 
 export async function cli(args: string[]): Promise<unknown> {
@@ -126,6 +136,40 @@ export async function cli(args: string[]): Promise<unknown> {
       loadArchive(inputs.slice(split + 1)),
     ]);
     return compareCoverage(left, right, window);
+  }
+  if (mode === "handoff") {
+    const window = parseWindow(inputs);
+    const maxBytes = natural(inputs[3], "maximum bytes");
+    const output = inputs[4];
+    if (!output) {
+      throw new RangeError("specify a handoff output path");
+    }
+    const archive = await loadArchive(inputs.slice(5));
+    const result = handoffWindow(archive, window, maxBytes);
+    if (!result.handedOff) {
+      return result;
+    }
+    await writeFile(output, result.handoff.bytesRead, { flag: "wx" });
+    return {
+      handedOff: true,
+      bytes: result.handoff.bytes,
+      files: result.handoff.manifest.files.length,
+      cells: result.handoff.manifest.cells.length,
+      placeholders: result.handoff.manifest.placeholders.length,
+      coverage: result.handoff.manifest.coverage.status,
+      manifest: result.handoff.manifest,
+    };
+  }
+  if (mode === "accept") {
+    // A receiver with only the offline package can check it without the originals.
+    const maxBytes = natural(inputs[0], "maximum bytes");
+    const result = acceptHandoffPackage(await loadHandoff(inputs[1]), maxBytes);
+    return result;
+  }
+  if (mode === "trace-handoff") {
+    const maxBytes = natural(inputs[1], "maximum bytes");
+    const archive = await loadArchive(inputs.slice(2));
+    return traceHandoff(archive, await loadHandoff(inputs[0]), maxBytes);
   }
   if (mode === "coverage" || mode === "series" || mode === "handoffs" || mode === "release") {
     const window = parseWindow(inputs);
